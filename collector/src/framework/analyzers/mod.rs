@@ -24,6 +24,8 @@ pub mod auth_header_remover;
 pub mod ssl_filter;
 pub mod event;
 pub mod common;
+pub mod llm_detector;
+pub mod llm_forwarder;
 
 #[cfg(test)]
 mod sse_processor_tests;
@@ -35,6 +37,8 @@ pub use http_parser::HTTPParser;
 pub use http_filter::{HTTPFilter, print_global_http_filter_metrics};
 pub use auth_header_remover::AuthHeaderRemover;
 pub use ssl_filter::{SSLFilter, print_global_ssl_filter_metrics};
+pub use llm_detector::{LLMDetector, print_global_llm_detector_metrics};
+pub use llm_forwarder::{LLMForwarder, ForwarderConfig};
 
 #[cfg(test)]
 mod comprehensive_analyzer_chain_tests {

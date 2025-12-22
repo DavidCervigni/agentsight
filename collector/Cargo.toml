@@ -7,7 +7,7 @@ edition = "2024"
 async-stream = "0.3"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5.41", features = ["derive"] }
+clap = { version = "4.5.41", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
 serde = { version = "1.0.219", features = ["derive"] }
@@ -19,6 +19,9 @@ uuid = { version = "1.0", features = ["v4"] }
 log = "0.4"
 env_logger = "0.10"
 chunked_transfer = "1.5"
+
+# HTTP client for forwarding
+reqwest = { version = "0.12", features = ["json"] }
 
 # Web server dependencies
 hyper = { version = "1.0", features = ["full"] }

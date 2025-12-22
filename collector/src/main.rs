@@ -10,7 +10,7 @@ mod server;
 use framework::{
     binary_extractor::BinaryExtractor,
     runners::{SslRunner, ProcessRunner, AgentRunner, RunnerError, Runner},
-    analyzers::{OutputAnalyzer, FileLogger, SSEProcessor, HTTPParser, HTTPFilter, AuthHeaderRemover, SSLFilter, print_global_http_filter_metrics, print_global_ssl_filter_metrics}
+    analyzers::{OutputAnalyzer, FileLogger, SSEProcessor, HTTPParser, HTTPFilter, AuthHeaderRemover, SSLFilter, print_global_http_filter_metrics, print_global_ssl_filter_metrics, LLMDetector, LLMForwarder, ForwarderConfig, print_global_llm_detector_metrics}
 };
 
 use server::WebServer;
@@ -34,6 +34,9 @@ async fn setup_signal_handler() {
         
         // Print SSL filter metrics using the global function
         print_global_ssl_filter_metrics();
+        
+        // Print LLM detector metrics
+        print_global_llm_detector_metrics();
         
         SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
         std::process::exit(0);
@@ -158,6 +161,26 @@ enum Commands {
         /// Disable authorization header removal from HTTP traffic
         #[arg(long)]
         disable_auth_removal: bool,
+        
+        /// Enable LLM/MCP/A2A detection and filtering
+        #[arg(long)]
+        llm_detect: bool,
+        /// Deduplication TTL in seconds (used with --llm-detect)
+        #[arg(long, default_value = "5")]
+        dedupe_ttl: u64,
+        /// Server URL to forward detected LLM events to
+        #[arg(long, requires = "llm_detect")]
+        forward_url: Option<String>,
+        /// Authentication token for forwarding server (can also use FORWARD_TOKEN env var)
+        #[arg(long, env = "FORWARD_TOKEN", requires = "forward_url")]
+        forward_token: Option<String>,
+        /// Batch size before sending events (used with --forward-url)
+        #[arg(long, default_value = "10")]
+        forward_batch_size: usize,
+        /// Flush interval in seconds (used with --forward-url)
+        #[arg(long, default_value = "5")]
+        forward_flush_interval: u64,
+        
         /// Output file
         #[arg(short = 'o', long, default_value = "trace.log")]
         output: Option<String>,
@@ -222,7 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match &cli.command {
         Commands::Ssl { sse_merge, http_parser, http_raw_data, http_filter, disable_auth_removal, ssl_filter, quiet, rotate_logs, max_log_size, server, server_port, log_file, args } => run_raw_ssl(&binary_extractor, *sse_merge, *http_parser, *http_raw_data, http_filter, *disable_auth_removal, ssl_filter, *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref(), args).await.map_err(convert_runner_error)?,
         Commands::Process { quiet, rotate_logs, max_log_size, server, server_port, log_file, args } => run_raw_process(&binary_extractor, *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref(), args).await.map_err(convert_runner_error)?,
-        Commands::Trace { ssl, ssl_uid, pid, comm, ssl_filter, ssl_handshake, ssl_http, ssl_raw_data, process, duration, mode, http_filter, disable_auth_removal, output, quiet, rotate_logs, max_log_size, server, server_port, log_file } => run_trace(&binary_extractor, *ssl, *pid, *ssl_uid, comm.as_deref(), ssl_filter, *ssl_handshake, *ssl_http, *ssl_raw_data, *process, *duration, *mode, http_filter, *disable_auth_removal, output.as_deref(), *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref()).await.map_err(convert_runner_error)?,
+        Commands::Trace { ssl, ssl_uid, pid, comm, ssl_filter, ssl_handshake, ssl_http, ssl_raw_data, process, duration, mode, http_filter, disable_auth_removal, llm_detect, dedupe_ttl, forward_url, forward_token, forward_batch_size, forward_flush_interval, output, quiet, rotate_logs, max_log_size, server, server_port, log_file } => run_trace(&binary_extractor, *ssl, *pid, *ssl_uid, comm.as_deref(), ssl_filter, *ssl_handshake, *ssl_http, *ssl_raw_data, *process, *duration, *mode, http_filter, *disable_auth_removal, *llm_detect, *dedupe_ttl, forward_url.as_deref(), forward_token.as_deref(), *forward_batch_size, *forward_flush_interval, output.as_deref(), *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref()).await.map_err(convert_runner_error)?,
         Commands::Record { comm, output, rotate_logs, max_log_size, server_port, log_file } => {
             // Predefined filter patterns optimized for agent monitoring
             let http_filter_patterns = vec![
@@ -232,7 +255,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "data=0\\r\\n\\r\\n | data.type=binary".to_string(),
             ];
             
-            run_trace(&binary_extractor, true, None, None, Some(comm), &ssl_filter_patterns, false, true, false, true, None, None, &http_filter_patterns, false, Some(output), true, *rotate_logs, *max_log_size, true, *server_port, log_file.as_deref().or(Some(output))).await.map_err(convert_runner_error)?
+            // Record mode enables LLM detection by default
+            run_trace(&binary_extractor, true, None, None, Some(comm), &ssl_filter_patterns, false, true, false, true, None, None, &http_filter_patterns, false, true, 5, None, None, 10, 5, Some(output), true, *rotate_logs, *max_log_size, true, *server_port, log_file.as_deref().or(Some(output))).await.map_err(convert_runner_error)?
         },
     }
     
@@ -387,6 +411,12 @@ async fn run_trace(
     mode: Option<u32>,
     http_filter: &[String],
     disable_auth_removal: bool,
+    llm_detect: bool,
+    dedupe_ttl: u64,
+    forward_url: Option<&str>,
+    forward_token: Option<&str>,
+    forward_batch_size: usize,
+    forward_flush_interval: u64,
     output: Option<&str>,
     quiet: bool,
     rotate_logs: bool,
@@ -489,6 +519,22 @@ async fn run_trace(
     }
     
     // Add global analyzers (HTTP filter is now added to SSL runner instead)
+    
+    // Add LLM detector if enabled (must be before forwarder)
+    if llm_detect {
+        let detector = LLMDetector::new().with_dedupe_ttl(dedupe_ttl);
+        agent = agent.add_global_analyzer(Box::new(detector));
+        println!("✓ LLM/MCP/A2A detection enabled (dedupe TTL: {}s)", dedupe_ttl);
+        
+        // Add forwarder if URL is provided
+        if let (Some(url), Some(token)) = (forward_url, forward_token) {
+            let config = ForwarderConfig::new(url.to_string(), token.to_string())
+                .with_batch_size(forward_batch_size)
+                .with_flush_interval(forward_flush_interval);
+            agent = agent.add_global_analyzer(Box::new(LLMForwarder::new(config)));
+            println!("✓ Forwarding to: {} (batch: {}, flush: {}s)", url, forward_batch_size, forward_flush_interval);
+        }
+    }
     
     if let Some(output_path) = output {
         agent = agent.add_global_analyzer(Box::new(

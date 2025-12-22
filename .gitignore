@@ -11,3 +11,7 @@ ssl_timeline.json
 agentsight
 record.log
 record.log.*
+
+frontend/package-lock.json
+frontend/package-lock.json
+frontend/yarn.lock
