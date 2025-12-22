@@ -27,6 +27,13 @@ The LLM detection system provides:
 ./agentsight trace -c claude --llm-detect
 ```
 
+
+Example:
+
+```bash 
+sudo ./target/release/agentsight trace --llm-detect --process false --forward-url "https://dev1.twsforge.com/events" --forward-token "your-secret-token"
+```
+
 ### Forwarding to a Remote Server
 
 ```bash

@@ -586,6 +586,135 @@ impl LLMDetector {
         update_global_metrics(&self.metrics);
     }
 
+    // ==================== Raw SSL extraction methods ====================
+
+    /// Extract LLM-relevant content from raw SSL data (including HTTP/2)
+    /// Returns (body, path, message_type) if LLM content is found
+    fn extract_from_raw_ssl(raw_data: &str) -> Option<(String, String, String)> {
+        // Try to determine the path from the raw data first
+        let path = Self::extract_path_from_raw(raw_data);
+        
+        // Look for JSON objects that contain LLM patterns
+        // Try to find the start of a valid JSON object with LLM content
+        let json_starts = [
+            "{\"model\"",
+            "{ \"model\"",
+            "{\"messages\"",
+            "{ \"messages\"",
+            "{\"choices\"",
+            "{ \"choices\"",
+            "{\"prompt\"",
+            "{ \"prompt\"",
+            "{\n",  // Pretty-printed JSON
+        ];
+        
+        let mut best_json: Option<String> = None;
+        
+        for start_pattern in &json_starts {
+            if let Some(start_idx) = raw_data.find(start_pattern) {
+                let remaining = &raw_data[start_idx..];
+                // Find the matching closing brace by counting
+                if let Some(json_str) = Self::extract_balanced_json(remaining) {
+                    // Verify it has LLM patterns
+                    let has_llm = json_str.contains("\"messages\"") ||
+                                  json_str.contains("\"model\"") ||
+                                  json_str.contains("\"choices\"") ||
+                                  json_str.contains("\"completion\"") ||
+                                  json_str.contains("\"prompt\"");
+                    if has_llm {
+                        best_json = Some(json_str);
+                        break;
+                    }
+                }
+            }
+        }
+        
+        let potential_json = best_json?;
+        
+        // Determine if request or response based on content
+        let msg_type = if potential_json.contains("\"choices\"") || 
+                         potential_json.contains("\"completion\"") ||
+                         potential_json.contains("\"finish_reason\"") ||
+                         potential_json.contains("\"usage\"") {
+            "response"
+        } else if potential_json.contains("\"messages\"") && 
+                  (potential_json.contains("\"role\"") || potential_json.contains("\"model\"")) {
+            "request"
+        } else {
+            "unknown"
+        };
+        
+        Some((potential_json, path, msg_type.to_string()))
+    }
+    
+    /// Extract a balanced JSON object from the start of the string
+    fn extract_balanced_json(s: &str) -> Option<String> {
+        if !s.starts_with('{') && !s.starts_with("{\n") && !s.starts_with("{ ") {
+            // Find the actual start
+            let start = s.find('{')?;
+            return Self::extract_balanced_json(&s[start..]);
+        }
+        
+        let mut depth = 0;
+        let mut in_string = false;
+        let mut escape_next = false;
+        
+        for (i, c) in s.char_indices() {
+            if escape_next {
+                escape_next = false;
+                continue;
+            }
+            
+            match c {
+                '\\' if in_string => escape_next = true,
+                '"' => in_string = !in_string,
+                '{' if !in_string => depth += 1,
+                '}' if !in_string => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(s[..=i].to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        
+        None
+    }
+    
+    /// Try to extract path from raw HTTP data
+    fn extract_path_from_raw(raw_data: &str) -> String {
+        // Look for common LLM API paths in the raw data
+        let llm_paths = [
+            "/v1/chat/completions",
+            "/v1/messages", 
+            "/v1/complete",
+            "/v1/completions",
+            "/api/generate",
+            "/api/chat",
+            "/chat/completions",
+        ];
+        
+        for path in &llm_paths {
+            if raw_data.contains(path) {
+                return path.to_string();
+            }
+        }
+        
+        // Try to extract from HTTP/1.1 request line
+        if let Some(post_idx) = raw_data.find("POST ") {
+            let after_post = &raw_data[post_idx + 5..];
+            if let Some(space_idx) = after_post.find(' ') {
+                let path = &after_post[..space_idx];
+                if path.starts_with('/') {
+                    return path.to_string();
+                }
+            }
+        }
+        
+        String::new()
+    }
+
     // ==================== Static methods for use in async closures ====================
 
     /// Static version of detect for use in async closures
@@ -973,10 +1102,33 @@ impl Analyzer for LLMDetector {
             let metrics = Arc::clone(&metrics);
             
             async move {
-                // Only process http_parser events
-                if event.source != "http_parser" {
+                // Process both http_parser and ssl events
+                let (body, path, msg_type, from_raw_ssl) = if event.source == "http_parser" {
+                    // Standard HTTP parsed event
+                    let body = event.data.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let path = event.data.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let msg_type = event.data.get("message_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    (body, path, msg_type, false)
+                } else if event.source == "ssl" {
+                    // Raw SSL event - try to extract LLM content from raw data
+                    let raw_data = event.data.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                    
+                    // Try to extract body and path from raw SSL data
+                    match Self::extract_from_raw_ssl(raw_data) {
+                        Some((body, path, msg_type)) => (body, path, msg_type, true),
+                        None => {
+                            if debug {
+                                eprintln!("[LLMDetector] SSL event has no extractable LLM content from {}", event.comm);
+                            }
+                            return None;
+                        }
+                    }
+                } else {
+                    if debug {
+                        eprintln!("[LLMDetector] Skipping event with unknown source: {}", event.source);
+                    }
                     return None;
-                }
+                };
 
                 // Update total count
                 {
@@ -984,11 +1136,36 @@ impl Analyzer for LLMDetector {
                     m.total_events += 1;
                 }
 
+                // Debug: print event details before detection
+                if debug {
+                    eprintln!("[LLMDetector] Processing event: comm={}, path={}, msg_type={}, body_len={}, from_ssl={}", 
+                             event.comm, path, msg_type, body.len(), from_raw_ssl);
+                }
+
+                // Build detection data (use extracted values for raw SSL)
+                let detection_data = if from_raw_ssl {
+                    serde_json::json!({
+                        "body": body,
+                        "path": path,
+                        "message_type": msg_type,
+                    })
+                } else {
+                    event.data.clone()
+                };
+
                 // Try to detect LLM/MCP/A2A content using static methods
-                let detection = Self::detect_static(&event.data)?;
+                let detection = match Self::detect_static(&detection_data) {
+                    Some(d) => d,
+                    None => {
+                        if debug {
+                            eprintln!("[LLMDetector] No detection match for event from {}", event.comm);
+                        }
+                        return None;
+                    }
+                };
 
                 // Compute hash for deduplication
-                let hash = Self::compute_hash_static(event.pid, &event.comm, &event.data);
+                let hash = Self::compute_hash_static(event.pid, &event.comm, &detection_data);
 
                 // Check for duplicates
                 let is_dup = {
@@ -1069,7 +1246,14 @@ impl Analyzer for LLMDetector {
                         "tool_name": detection.tool_name,
                         "method": detection.method,
                         "content_hash": hash,
+                        "from_raw_ssl": from_raw_ssl,
                     }));
+                    // Add extracted content for raw SSL events
+                    if from_raw_ssl {
+                        obj.insert("_extracted_body".to_string(), serde_json::Value::String(body));
+                        obj.insert("_extracted_path".to_string(), serde_json::Value::String(path));
+                        obj.insert("_extracted_msg_type".to_string(), serde_json::Value::String(msg_type));
+                    }
                 }
 
                 Some(crate::framework::core::Event::new_with_timestamp(
