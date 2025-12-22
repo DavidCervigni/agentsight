@@ -16,14 +16,16 @@ static LLM_DETECTOR_GLOBAL_METRICS: std::sync::OnceLock<Arc<Mutex<DetectorMetric
 pub fn print_global_llm_detector_metrics() {
     if let Some(metrics_ref) = LLM_DETECTOR_GLOBAL_METRICS.get() {
         if let Ok(metrics) = metrics_ref.lock() {
-            println!("[LLMDetector Global Metrics] Total: {}, Detected: {}, Deduplicated: {}, LLM: {}, MCP: {}, A2A: {}, Tools: {}", 
+            println!("[LLMDetector Global Metrics] Total: {}, Detected: {}, Deduplicated: {}, LLM: {}, Streaming: {}, MCP: {}, A2A: {}, Tools: {}, SSL Skipped: {}", 
                      metrics.total_events,
                      metrics.detected_events,
                      metrics.deduplicated_events,
                      metrics.llm_events,
+                     metrics.streaming_events,
                      metrics.mcp_events,
                      metrics.a2a_events,
-                     metrics.tool_events);
+                     metrics.tool_events,
+                     metrics.skipped_ssl_duplicates);
         }
     } else {
         println!("[LLMDetector Global Metrics] No metrics available");
@@ -45,6 +47,7 @@ fn update_global_metrics(metrics: &DetectorMetrics) {
 pub enum DetectionCategory {
     LlmRequest,
     LlmResponse,
+    LlmStreamChunk,  // SSE/streaming delta responses
     McpToolCall,
     McpToolList,
     McpToolResult,
@@ -62,6 +65,7 @@ impl std::fmt::Display for DetectionCategory {
         match self {
             DetectionCategory::LlmRequest => write!(f, "llm_request"),
             DetectionCategory::LlmResponse => write!(f, "llm_response"),
+            DetectionCategory::LlmStreamChunk => write!(f, "llm_stream_chunk"),
             DetectionCategory::McpToolCall => write!(f, "mcp_tool_call"),
             DetectionCategory::McpToolList => write!(f, "mcp_tool_list"),
             DetectionCategory::McpToolResult => write!(f, "mcp_tool_result"),
@@ -83,9 +87,11 @@ pub struct DetectorMetrics {
     pub detected_events: u64,
     pub deduplicated_events: u64,
     pub llm_events: u64,
+    pub streaming_events: u64,
     pub mcp_events: u64,
     pub a2a_events: u64,
     pub tool_events: u64,
+    pub skipped_ssl_duplicates: u64,
 }
 
 /// Deduplication entry with expiry tracking
@@ -97,14 +103,18 @@ struct DedupeEntry {
 /// LLM/MCP/A2A Detector with deduplication
 /// 
 /// This analyzer detects:
-/// - LLM API calls (OpenAI, Anthropic, Cohere, Ollama, etc.)
+/// - LLM API calls (OpenAI, Anthropic, Cohere, Ollama, Azure, Gemini, Bedrock, etc.)
 /// - MCP (Model Context Protocol) tool calls and results
 /// - A2A (Agent-to-Agent) protocol messages
 /// - Generic tool calls in various formats
+/// - Streaming SSE/delta responses
 pub struct LLMDetector {
     name: String,
     /// Deduplication cache: hash -> entry
     dedupe_cache: HashMap<u64, DedupeEntry>,
+    /// Cache of recently seen http_parser events to avoid ssl duplicates
+    /// Key: (pid, body_hash), Value: timestamp
+    http_parser_seen: HashMap<(u32, u64), Instant>,
     /// TTL for deduplication entries
     dedupe_ttl: Duration,
     /// Last cleanup time
@@ -127,6 +137,7 @@ impl LLMDetector {
         Self {
             name: "LLMDetector".to_string(),
             dedupe_cache: HashMap::new(),
+            http_parser_seen: HashMap::new(),
             dedupe_ttl: Duration::from_secs(5),
             last_cleanup: Instant::now(),
             cleanup_interval: Duration::from_secs(10),
@@ -291,7 +302,7 @@ impl LLMDetector {
     }
 
     /// Detect tool calls (OpenAI/Anthropic style)
-    fn detect_tool_calls(&self, body: &str, is_request: bool) -> Option<DetectionResult> {
+    fn detect_tool_calls(&self, body: &str, _is_request: bool) -> Option<DetectionResult> {
         // OpenAI function calling / tool_calls
         if body.contains("\"tool_calls\"") || body.contains("\"function_call\"") {
             let tool_name = self.extract_tool_name(body);
@@ -569,6 +580,10 @@ impl LLMDetector {
             DetectionCategory::LlmRequest | DetectionCategory::LlmResponse => {
                 self.metrics.llm_events += 1;
             }
+            DetectionCategory::LlmStreamChunk => {
+                self.metrics.llm_events += 1;
+                self.metrics.streaming_events += 1;
+            }
             DetectionCategory::McpToolCall | DetectionCategory::McpToolList | 
             DetectionCategory::McpToolResult | DetectionCategory::McpResourceRead |
             DetectionCategory::McpPromptGet => {
@@ -684,15 +699,35 @@ impl LLMDetector {
     
     /// Try to extract path from raw HTTP data
     fn extract_path_from_raw(raw_data: &str) -> String {
-        // Look for common LLM API paths in the raw data
+        // Look for common LLM API paths in the raw data (expanded list)
         let llm_paths = [
+            // OpenAI
             "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/engines",
+            "/chat/completions",
+            // Azure OpenAI
+            "/openai/deployments/",
+            // Anthropic
             "/v1/messages", 
             "/v1/complete",
-            "/v1/completions",
+            // Google Gemini / Vertex AI
+            "/v1beta/models/",
+            "/v1/models/",
+            "generateContent",
+            "streamGenerateContent",
+            // AWS Bedrock
+            "/model/",
+            "invoke-with-response-stream",
+            // Ollama
             "/api/generate",
             "/api/chat",
-            "/chat/completions",
+            // Groq / Together / Fireworks
+            "/inference/",
+            // Mistral
+            "/v1/fim/completions",
+            // Replicate
+            "/v1/predictions",
         ];
         
         for path in &llm_paths {
@@ -901,18 +936,44 @@ impl LLMDetector {
 
     /// Static LLM detection
     fn detect_llm_static(body: &str, path: &str, is_request: bool) -> Option<DetectionResult> {
+        // Expanded path patterns for more providers
         let llm_paths = [
+            // OpenAI
             "/v1/chat/completions",
-            "/v1/messages",
-            "/v1/complete",
             "/v1/completions",
-            "/api/generate",
             "/v1/engines",
             "/chat/completions",
+            // Azure OpenAI
+            "/openai/deployments/",
+            // Anthropic
+            "/v1/messages",
+            "/v1/complete",
+            // Google Gemini / Vertex AI
+            "/v1beta/models/",
+            "/v1/models/",
+            "generateContent",
+            "streamGenerateContent",
+            // AWS Bedrock
+            "/model/",
+            "invoke-with-response-stream",
+            // Ollama
+            "/api/generate",
             "/api/chat",
+            // Groq / Together / Fireworks (OpenAI-compatible)
+            "/inference/",
+            // Mistral
+            "/v1/fim/completions",
+            // Replicate
+            "/v1/predictions",
         ];
         
         let path_match = llm_paths.iter().any(|p| path.contains(p));
+
+        // Streaming detection patterns
+        let is_streaming = body.contains("\"delta\"") || 
+                          body.contains("\"event\":\"") ||
+                          body.contains("data: {") ||
+                          body.contains("\"type\":\"content_block_delta\"");
 
         let llm_body_patterns = [
             ("\"messages\"", 1),
@@ -928,6 +989,10 @@ impl LLMDetector {
             ("\"content_block\"", 2),
             ("\"finish_reason\"", 1),
             ("\"completion\"", 1),
+            // Additional patterns for other providers
+            ("\"candidates\"", 2),  // Google Gemini
+            ("\"generation\"", 1),  // Bedrock
+            ("\"response\"", 1),    // Ollama
         ];
 
         let body_score: i32 = llm_body_patterns
@@ -940,8 +1005,11 @@ impl LLMDetector {
             return None;
         }
 
+        // Determine category: request, response, or streaming chunk
         let category = if is_request {
             DetectionCategory::LlmRequest
+        } else if is_streaming && !body.contains("\"finish_reason\"") {
+            DetectionCategory::LlmStreamChunk
         } else {
             DetectionCategory::LlmResponse
         };
@@ -960,31 +1028,83 @@ impl LLMDetector {
 
     /// Static provider detection
     fn detect_provider_static(path: &str, body: &str) -> Option<String> {
-        if path.contains("openai") {
+        // Path-based detection (more providers)
+        if path.contains("openai.azure.com") || path.contains("/openai/deployments/") {
+            return Some("azure_openai".to_string());
+        }
+        if path.contains("openai") || path.contains("api.openai.com") {
             return Some("openai".to_string());
         }
-        if path.contains("anthropic") {
+        if path.contains("anthropic") || path.contains("api.anthropic.com") {
             return Some("anthropic".to_string());
         }
         if path.contains("cohere") {
             return Some("cohere".to_string());
         }
+        if path.contains("generativelanguage.googleapis.com") || path.contains("aiplatform.googleapis.com") {
+            return Some("google".to_string());
+        }
+        if path.contains("bedrock") || path.contains("bedrock-runtime") {
+            return Some("aws_bedrock".to_string());
+        }
+        if path.contains("groq.com") || path.contains("api.groq.com") {
+            return Some("groq".to_string());
+        }
+        if path.contains("together.xyz") || path.contains("api.together.xyz") {
+            return Some("together".to_string());
+        }
+        if path.contains("fireworks.ai") {
+            return Some("fireworks".to_string());
+        }
+        if path.contains("mistral.ai") || path.contains("api.mistral.ai") {
+            return Some("mistral".to_string());
+        }
+        if path.contains("perplexity.ai") {
+            return Some("perplexity".to_string());
+        }
+        if path.contains("replicate.com") {
+            return Some("replicate".to_string());
+        }
         if path.contains("/api/generate") || path.contains("/api/chat") {
             return Some("ollama".to_string());
         }
+        
         Self::detect_provider_from_body_static(body)
     }
 
     /// Static provider detection from body
     fn detect_provider_from_body_static(body: &str) -> Option<String> {
-        if body.contains("gpt-4") || body.contains("gpt-3.5") || body.contains("\"choices\"") {
+        // OpenAI model patterns
+        if body.contains("gpt-4") || body.contains("gpt-3.5") || body.contains("o1-") || body.contains("chatgpt-") {
             return Some("openai".to_string());
         }
-        if body.contains("claude") || body.contains("content_block") {
+        // Anthropic patterns
+        if body.contains("claude-") || body.contains("content_block") {
             return Some("anthropic".to_string());
         }
+        // Google Gemini patterns
+        if body.contains("gemini-") || body.contains("\"candidates\"") {
+            return Some("google".to_string());
+        }
+        // AWS Bedrock patterns
+        if body.contains("amazon.") || body.contains("anthropic.claude") || body.contains("ai21.") {
+            return Some("aws_bedrock".to_string());
+        }
+        // Mistral patterns
+        if body.contains("mistral-") || body.contains("mixtral-") {
+            return Some("mistral".to_string());
+        }
+        // Llama patterns (could be various providers)
+        if body.contains("llama-") || body.contains("llama3") {
+            return Some("llama".to_string());
+        }
+        // Cohere patterns
         if body.contains("command") && body.contains("cohere") {
             return Some("cohere".to_string());
+        }
+        // Generic choices pattern (likely OpenAI-compatible)
+        if body.contains("\"choices\"") {
+            return Some("openai_compatible".to_string());
         }
         None
     }
@@ -1066,6 +1186,18 @@ impl LLMDetector {
         
         result
     }
+
+    /// Compute a hash of just the body content (for cross-source deduplication)
+    fn compute_body_hash(body: &str) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        
+        let mut hasher = DefaultHasher::new();
+        // Normalize and hash the body
+        let normalized = Self::normalize_for_hash_static(body);
+        normalized.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// Result of detection
@@ -1092,12 +1224,14 @@ impl Analyzer for LLMDetector {
         
         // We need interior mutability for the mutable state
         let dedupe_cache = Arc::new(Mutex::new(std::mem::take(&mut self.dedupe_cache)));
+        let http_parser_seen = Arc::new(Mutex::new(std::mem::take(&mut self.http_parser_seen)));
         let last_cleanup = Arc::new(Mutex::new(self.last_cleanup));
         let cleanup_interval = self.cleanup_interval;
         let metrics = Arc::new(Mutex::new(std::mem::take(&mut self.metrics)));
         
         let filtered_stream = stream.filter_map(move |event| {
             let dedupe_cache = Arc::clone(&dedupe_cache);
+            let http_parser_seen = Arc::clone(&http_parser_seen);
             let last_cleanup = Arc::clone(&last_cleanup);
             let metrics = Arc::clone(&metrics);
             
@@ -1108,14 +1242,50 @@ impl Analyzer for LLMDetector {
                     let body = event.data.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let path = event.data.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let msg_type = event.data.get("message_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    
+                    // Track this http_parser event to avoid ssl duplicates
+                    if !body.is_empty() {
+                        let body_hash = LLMDetector::compute_body_hash(&body);
+                        if let Ok(mut seen) = http_parser_seen.lock() {
+                            seen.insert((event.pid, body_hash), Instant::now());
+                        }
+                    }
+                    
                     (body, path, msg_type, false)
                 } else if event.source == "ssl" {
                     // Raw SSL event - try to extract LLM content from raw data
                     let raw_data = event.data.get("data").and_then(|v| v.as_str()).unwrap_or("");
                     
                     // Try to extract body and path from raw SSL data
-                    match Self::extract_from_raw_ssl(raw_data) {
-                        Some((body, path, msg_type)) => (body, path, msg_type, true),
+                    match LLMDetector::extract_from_raw_ssl(raw_data) {
+                        Some((body, path, msg_type)) => {
+                            // Check if we already saw this content via http_parser
+                            let body_hash = LLMDetector::compute_body_hash(&body);
+                            let already_seen = {
+                                if let Ok(seen) = http_parser_seen.lock() {
+                                    if let Some(ts) = seen.get(&(event.pid, body_hash)) {
+                                        Instant::now().duration_since(*ts) < dedupe_ttl
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            
+                            if already_seen {
+                                if debug {
+                                    eprintln!("[LLMDetector] Skipping SSL event - already seen via http_parser from {}", event.comm);
+                                }
+                                // Update metric for skipped SSL duplicates
+                                if let Ok(mut m) = metrics.lock() {
+                                    m.skipped_ssl_duplicates += 1;
+                                }
+                                return None;
+                            }
+                            
+                            (body, path, msg_type, true)
+                        },
                         None => {
                             if debug {
                                 eprintln!("[LLMDetector] SSL event has no extractable LLM content from {}", event.comm);
@@ -1154,7 +1324,7 @@ impl Analyzer for LLMDetector {
                 };
 
                 // Try to detect LLM/MCP/A2A content using static methods
-                let detection = match Self::detect_static(&detection_data) {
+                let detection = match LLMDetector::detect_static(&detection_data) {
                     Some(d) => d,
                     None => {
                         if debug {
@@ -1165,7 +1335,7 @@ impl Analyzer for LLMDetector {
                 };
 
                 // Compute hash for deduplication
-                let hash = Self::compute_hash_static(event.pid, &event.comm, &detection_data);
+                let hash = LLMDetector::compute_hash_static(event.pid, &event.comm, &detection_data);
 
                 // Check for duplicates
                 let is_dup = {
@@ -1173,11 +1343,14 @@ impl Analyzer for LLMDetector {
                     let mut cache = dedupe_cache.lock().ok()?;
                     let mut last_clean = last_cleanup.lock().ok()?;
                     
-                    // Periodic cleanup
+                    // Periodic cleanup (also clean http_parser_seen)
                     if now.duration_since(*last_clean) > cleanup_interval {
                         cache.retain(|_, entry| {
                             now.duration_since(entry.last_seen) < dedupe_ttl
                         });
+                        if let Ok(mut seen) = http_parser_seen.lock() {
+                            seen.retain(|_, ts| now.duration_since(*ts) < dedupe_ttl);
+                        }
                         *last_clean = now;
                     }
 
@@ -1214,6 +1387,10 @@ impl Analyzer for LLMDetector {
                     match &detection.category {
                         DetectionCategory::LlmRequest | DetectionCategory::LlmResponse => {
                             m.llm_events += 1;
+                        }
+                        DetectionCategory::LlmStreamChunk => {
+                            m.llm_events += 1;
+                            m.streaming_events += 1;
                         }
                         DetectionCategory::McpToolCall | DetectionCategory::McpToolList | 
                         DetectionCategory::McpToolResult | DetectionCategory::McpResourceRead |
