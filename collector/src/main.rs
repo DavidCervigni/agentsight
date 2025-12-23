@@ -180,6 +180,9 @@ enum Commands {
         /// Flush interval in seconds (used with --forward-url)
         #[arg(long, default_value = "5")]
         forward_flush_interval: u64,
+        /// Aggregation window in seconds - events from same process/model grouped (used with --forward-url)
+        #[arg(long, default_value = "3600")]
+        forward_agg_window: u64,
         
         /// Output file
         #[arg(short = 'o', long, default_value = "trace.log")]
@@ -245,7 +248,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match &cli.command {
         Commands::Ssl { sse_merge, http_parser, http_raw_data, http_filter, disable_auth_removal, ssl_filter, quiet, rotate_logs, max_log_size, server, server_port, log_file, args } => run_raw_ssl(&binary_extractor, *sse_merge, *http_parser, *http_raw_data, http_filter, *disable_auth_removal, ssl_filter, *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref(), args).await.map_err(convert_runner_error)?,
         Commands::Process { quiet, rotate_logs, max_log_size, server, server_port, log_file, args } => run_raw_process(&binary_extractor, *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref(), args).await.map_err(convert_runner_error)?,
-        Commands::Trace { ssl, ssl_uid, pid, comm, ssl_filter, ssl_handshake, ssl_http, ssl_raw_data, process, duration, mode, http_filter, disable_auth_removal, llm_detect, dedupe_ttl, forward_url, forward_token, forward_batch_size, forward_flush_interval, output, quiet, rotate_logs, max_log_size, server, server_port, log_file } => run_trace(&binary_extractor, *ssl, *pid, *ssl_uid, comm.as_deref(), ssl_filter, *ssl_handshake, *ssl_http, *ssl_raw_data, *process, *duration, *mode, http_filter, *disable_auth_removal, *llm_detect, *dedupe_ttl, forward_url.as_deref(), forward_token.as_deref(), *forward_batch_size, *forward_flush_interval, output.as_deref(), *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref()).await.map_err(convert_runner_error)?,
+        Commands::Trace { ssl, ssl_uid, pid, comm, ssl_filter, ssl_handshake, ssl_http, ssl_raw_data, process, duration, mode, http_filter, disable_auth_removal, llm_detect, dedupe_ttl, forward_url, forward_token, forward_batch_size, forward_flush_interval, forward_agg_window, output, quiet, rotate_logs, max_log_size, server, server_port, log_file } => run_trace(&binary_extractor, *ssl, *pid, *ssl_uid, comm.as_deref(), ssl_filter, *ssl_handshake, *ssl_http, *ssl_raw_data, *process, *duration, *mode, http_filter, *disable_auth_removal, *llm_detect, *dedupe_ttl, forward_url.as_deref(), forward_token.as_deref(), *forward_batch_size, *forward_flush_interval, *forward_agg_window, output.as_deref(), *quiet, *rotate_logs, *max_log_size, *server, *server_port, log_file.as_deref()).await.map_err(convert_runner_error)?,
         Commands::Record { comm, output, rotate_logs, max_log_size, server_port, log_file } => {
             // Predefined filter patterns optimized for agent monitoring
             let http_filter_patterns = vec![
@@ -256,7 +259,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ];
             
             // Record mode enables LLM detection by default
-            run_trace(&binary_extractor, true, None, None, Some(comm), &ssl_filter_patterns, false, true, false, true, None, None, &http_filter_patterns, false, true, 5, None, None, 10, 5, Some(output), true, *rotate_logs, *max_log_size, true, *server_port, log_file.as_deref().or(Some(output))).await.map_err(convert_runner_error)?
+            run_trace(&binary_extractor, true, None, None, Some(comm), &ssl_filter_patterns, false, true, false, true, None, None, &http_filter_patterns, false, true, 5, None, None, 10, 5, 3600, Some(output), true, *rotate_logs, *max_log_size, true, *server_port, log_file.as_deref().or(Some(output))).await.map_err(convert_runner_error)?
         },
     }
     
@@ -417,6 +420,7 @@ async fn run_trace(
     forward_token: Option<&str>,
     forward_batch_size: usize,
     forward_flush_interval: u64,
+    forward_agg_window: u64,
     output: Option<&str>,
     quiet: bool,
     rotate_logs: bool,
@@ -530,9 +534,10 @@ async fn run_trace(
         if let (Some(url), Some(token)) = (forward_url, forward_token) {
             let config = ForwarderConfig::new(url.to_string(), token.to_string())
                 .with_batch_size(forward_batch_size)
-                .with_flush_interval(forward_flush_interval);
+                .with_flush_interval(forward_flush_interval)
+                .with_aggregation_window(forward_agg_window);
             agent = agent.add_global_analyzer(Box::new(LLMForwarder::new(config)));
-            println!("✓ Forwarding to: {} (batch: {}, flush: {}s)", url, forward_batch_size, forward_flush_interval);
+            println!("✓ Forwarding to: {} (batch: {}, flush: {}s, agg: {}s)", url, forward_batch_size, forward_flush_interval, forward_agg_window);
         }
     }
     

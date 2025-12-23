@@ -149,11 +149,17 @@ User-Agent: agentsight-forwarder/0.1
   "batch_id": "uuid-v4",
   "timestamp": 1703232000000,
   "event_count": 5,
+  "collector_version": "0.1.0",
+  "os_info": "linux x86_64",
+  "connection_errors": 0,
   "events": [
     {
       "timestamp": 123456789,
       "pid": 1234,
       "comm": "node",
+      "process_id": "machine-hostname:node:openai:gpt-4",
+      "call_count": 15,
+      "window_start": 1703228400,
       "category": "llm_request",
       "provider": "openai",
       "model": "gpt-4",
@@ -174,11 +180,40 @@ User-Agent: agentsight-forwarder/0.1
 }
 ```
 
+### Host Registration & Heartbeat
+
+The collector automatically registers with the server:
+
+- **On startup**: Sends registration with `collector_version` and `os_info` (empty events array)
+- **Hourly heartbeat**: If no events, sends empty batch to keep host alive
+- **Connection errors**: Tracked locally, reported in next successful batch
+
+The server maintains a `collector_hosts` table tracking:
+- Which hosts are running the collector
+- When each host was last seen
+- Collector version and OS info
+- Accumulated connection errors
+
+### Process-Level Aggregation
+
+Events are aggregated by usage pattern (identified by `hostname:comm:provider:model`), not per LLM call or PID:
+
+- **Stable across restarts**: Same app calling same model = same entry
+- **Initial flush**: 10 seconds after first event (for dev feedback)
+- **Ongoing window**: 1 hour aggregation windows
+- **call_count**: Number of LLM calls in this aggregation window
+- **window_start**: Unix timestamp when the aggregation window started
+
+This reduces network traffic significantly while maintaining visibility. Note: Different Python scripts calling the same model on the same host will merge - enhanced eBPF with `cmdline`/`cwd` will address this.
+
 ### Batching Behavior
 
-- Events are buffered until `batch_size` is reached (default: 10)
-- A background task flushes the buffer every `flush_interval` seconds (default: 5)
-- Whichever condition is met first triggers a send
+Events are aggregated by usage pattern (`hostname:comm:provider:model`) and flushed periodically:
+
+- **Initial flush**: 10 seconds after first event for quick dev feedback
+- **Ongoing window**: Every 1 hour for long-running processes
+- Single event per usage pattern per window, with `call_count` showing total LLM calls
+- **Survives restarts**: Same app with same model = same aggregation bucket
 
 ## Event Enrichment
 

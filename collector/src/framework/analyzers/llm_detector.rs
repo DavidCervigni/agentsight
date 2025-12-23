@@ -16,7 +16,7 @@ static LLM_DETECTOR_GLOBAL_METRICS: std::sync::OnceLock<Arc<Mutex<DetectorMetric
 pub fn print_global_llm_detector_metrics() {
     if let Some(metrics_ref) = LLM_DETECTOR_GLOBAL_METRICS.get() {
         if let Ok(metrics) = metrics_ref.lock() {
-            println!("[LLMDetector Global Metrics] Total: {}, Detected: {}, Deduplicated: {}, LLM: {}, Streaming: {}, MCP: {}, A2A: {}, Tools: {}, SSL Skipped: {}", 
+           println!("[LLMDetector Global Metrics] Total: {}, Detected: {}, Deduplicated: {}, LLM: {}, Streaming: {}, MCP: {}, A2A: {}, Tools: {}, SSL Skipped: {}", 
                      metrics.total_events,
                      metrics.detected_events,
                      metrics.deduplicated_events,

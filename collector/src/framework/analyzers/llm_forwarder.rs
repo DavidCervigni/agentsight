@@ -24,6 +24,10 @@ pub struct ForwarderConfig {
     pub timeout_secs: u64,
     /// Enable debug logging
     pub debug: bool,
+    /// Initial flush delay for new processes (seconds) - quick feedback for dev
+    pub initial_flush_secs: u64,
+    /// Aggregation window for ongoing processes (seconds)
+    pub aggregation_window_secs: u64,
 }
 
 impl Default for ForwarderConfig {
@@ -36,6 +40,8 @@ impl Default for ForwarderConfig {
             hostname: None,
             timeout_secs: 10,
             debug: false,
+            initial_flush_secs: 10,        // Quick feedback: 10 seconds
+            aggregation_window_secs: 3600, // 1 hour window
         }
     }
 }
@@ -59,6 +65,11 @@ impl ForwarderConfig {
         self
     }
 
+    pub fn with_aggregation_window(mut self, secs: u64) -> Self {
+        self.aggregation_window_secs = secs;
+        self
+    }
+
     pub fn with_hostname(mut self, hostname: String) -> Self {
         self.hostname = Some(hostname);
         self
@@ -69,6 +80,9 @@ impl ForwarderConfig {
         self
     }
 }
+
+/// Collector version
+const COLLECTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Payload sent to the server
 #[derive(Debug, Serialize)]
@@ -81,20 +95,26 @@ pub struct ForwardPayload {
     pub timestamp: u64,
     /// Number of events in this batch
     pub event_count: usize,
+    /// Collector version
+    pub collector_version: String,
+    /// OS info
+    pub os_info: String,
+    /// Connection errors since last successful send
+    pub connection_errors: u32,
     /// The events themselves
     pub events: Vec<ForwardedEvent>,
 }
 
-/// A forwarded event with metadata
-#[derive(Debug, Serialize)]
+/// A forwarded event with metadata (supports aggregation)
+#[derive(Debug, Clone, Serialize)]
 pub struct ForwardedEvent {
-    /// Event timestamp (ns since boot)
+    /// Event timestamp (ns since boot) - last event in window
     pub timestamp: u64,
     /// Process ID
     pub pid: u32,
     /// Process command name
     pub comm: String,
-    /// Detection category
+    /// Detection category (last seen)
     pub category: Option<String>,
     /// LLM provider
     pub provider: Option<String>,
@@ -102,14 +122,43 @@ pub struct ForwardedEvent {
     pub model: Option<String>,
     /// Tool name (for tool calls)
     pub tool_name: Option<String>,
-    /// Full event data
+    /// Full event data (last event)
     pub data: serde_json::Value,
+    /// Process correlation ID: "{hostname}:{comm}:{provider}:{model}"
+    pub process_id: String,
+    /// Number of LLM calls aggregated in this window
+    pub call_count: u32,
+    /// Window start timestamp (ms since epoch)
+    pub window_start: u64,
+}
+
+/// Aggregation key for grouping events by process+provider (not PID)
+/// Model excluded: requests use 'gpt-4o-mini', responses use 'gpt-4o-mini-2024-07-18'
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+struct ProcessKey {
+    comm: String,
+    provider: String,
+}
+
+/// Aggregated event for a process
+#[derive(Debug, Clone)]
+struct AggregatedEvent {
+    event: ForwardedEvent,
+    first_seen: std::time::Instant,
+    initial_sent: bool,
 }
 
 /// Shared state for the forwarder
 struct ForwarderState {
-    buffer: Vec<ForwardedEvent>,
+    /// Aggregated events by process
+    aggregates: std::collections::HashMap<ProcessKey, AggregatedEvent>,
     last_flush: std::time::Instant,
+    /// Connection errors since last successful send
+    connection_errors: u32,
+    /// Last heartbeat time
+    last_heartbeat: std::time::Instant,
+    /// Initial registration sent
+    registered: bool,
 }
 
 /// LLM Forwarder - forwards detected LLM events to a remote server
@@ -148,8 +197,11 @@ impl LLMForwarder {
             name: "LLMForwarder".to_string(),
             config,
             state: Arc::new(Mutex::new(ForwarderState {
-                buffer: Vec::new(),
+                aggregates: std::collections::HashMap::new(),
                 last_flush: std::time::Instant::now(),
+                connection_errors: 0,
+                last_heartbeat: std::time::Instant::now(),
+                registered: false,
             })),
             hostname,
             background_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -167,8 +219,15 @@ impl LLMForwarder {
         let config = self.config.clone();
         let hostname = self.hostname.clone();
 
+        // Security warning for non-HTTPS
+        if !config.server_url.starts_with("https://") {
+            eprintln!("[LLMForwarder] ⚠️  WARNING: Using non-HTTPS URL - auth token and data sent in plaintext!");
+            eprintln!("[LLMForwarder]    Use https:// in production to encrypt traffic");
+        }
+
         tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(config.flush_interval_secs));
+            // Check every second for processes that need flushing
+            let mut ticker = interval(Duration::from_secs(1));
             
             // Create HTTP client
             let client = match reqwest::Client::builder()
@@ -182,32 +241,112 @@ impl LLMForwarder {
                 }
             };
 
+            // Get OS info once
+            let os_info = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+            
+            // Send initial registration
+            eprintln!("[LLMForwarder] Registering host {} (v{}) with {}", hostname, COLLECTOR_VERSION, config.server_url);
+            match Self::send_batch_with_state(&client, &config, &hostname, &os_info, vec![], &state).await {
+                Ok(_) => {
+                    eprintln!("[LLMForwarder] Host registered successfully");
+                    state.lock().await.registered = true;
+                }
+                Err(e) => {
+                    eprintln!("[LLMForwarder] ERROR registering host: {}", e);
+                    state.lock().await.connection_errors += 1;
+                }
+            }
+
             loop {
                 ticker.tick().await;
                 
-                let events = {
+                let (events_to_send, needs_heartbeat) = {
                     let mut s = state.lock().await;
-                    if s.buffer.is_empty() {
-                        continue;
+                    let now = std::time::Instant::now();
+                    let mut to_send = Vec::new();
+                    let mut keys_to_update = Vec::new();
+                    
+                    for (key, agg) in s.aggregates.iter() {
+                        let elapsed = now.duration_since(agg.first_seen);
+                        
+                        // Flush if: initial not sent AND initial delay passed, OR aggregation window passed
+                        let should_flush = if !agg.initial_sent {
+                            elapsed >= Duration::from_secs(config.initial_flush_secs)
+                        } else {
+                            elapsed >= Duration::from_secs(config.aggregation_window_secs)
+                        };
+                        
+                        if should_flush {
+                            to_send.push(agg.event.clone());
+                            keys_to_update.push(key.clone());
+                        }
                     }
-                    s.last_flush = std::time::Instant::now();
-                    std::mem::take(&mut s.buffer)
+                    
+                    // Mark as sent and reset for next window
+                    for key in keys_to_update {
+                        if let Some(agg) = s.aggregates.get_mut(&key) {
+                            agg.initial_sent = true;
+                            agg.first_seen = now;
+                            agg.event.call_count = 0;
+                            agg.event.window_start = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64;
+                        }
+                    }
+                    
+                    // Check if heartbeat needed (every hour)
+                    let heartbeat_due = now.duration_since(s.last_heartbeat) >= Duration::from_secs(3600);
+                    if heartbeat_due {
+                        s.last_heartbeat = now;
+                    }
+                    
+                    s.last_flush = now;
+                    let is_empty = to_send.is_empty();
+                    (to_send, heartbeat_due && is_empty)
                 };
 
-                if let Err(e) = Self::send_batch(&client, &config, &hostname, events).await {
-                    eprintln!("[LLMForwarder] Failed to send batch: {}", e);
+                // Send heartbeat if no events but heartbeat is due
+                if needs_heartbeat {
+                    eprintln!("[LLMForwarder] Sending hourly heartbeat");
+                    match Self::send_batch_with_state(&client, &config, &hostname, &os_info, vec![], &state).await {
+                        Ok(_) => eprintln!("[LLMForwarder] Heartbeat sent"),
+                        Err(e) => {
+                            eprintln!("[LLMForwarder] ERROR sending heartbeat: {}", e);
+                            state.lock().await.connection_errors += 1;
+                        }
+                    }
+                }
+
+                if !events_to_send.is_empty() {
+                    let event_count = events_to_send.len();
+                    let total_calls: u32 = events_to_send.iter().map(|e| e.call_count).sum();
+                    eprintln!("[LLMForwarder] Sending batch: {} processes, {} total calls to {}", 
+                             event_count, total_calls, config.server_url);
+                    
+                    match Self::send_batch_with_state(&client, &config, &hostname, &os_info, events_to_send, &state).await {
+                        Ok(_) => eprintln!("[LLMForwarder] Batch sent successfully"),
+                        Err(e) => {
+                            eprintln!("[LLMForwarder] ERROR sending batch: {}", e);
+                            state.lock().await.connection_errors += 1;
+                        }
+                    }
                 }
             }
         });
     }
 
-    /// Send a batch of events to the server
-    async fn send_batch(
+    /// Send a batch of events to the server with state tracking
+    async fn send_batch_with_state(
         client: &reqwest::Client,
         config: &ForwarderConfig,
         hostname: &str,
+        os_info: &str,
         events: Vec<ForwardedEvent>,
+        state: &Arc<Mutex<ForwarderState>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let connection_errors = state.lock().await.connection_errors;
+        
         let payload = ForwardPayload {
             hostname: hostname.to_string(),
             batch_id: uuid::Uuid::new_v4().to_string(),
@@ -216,6 +355,9 @@ impl LLMForwarder {
                 .unwrap()
                 .as_millis() as u64,
             event_count: events.len(),
+            collector_version: COLLECTOR_VERSION.to_string(),
+            os_info: os_info.to_string(),
+            connection_errors,
             events,
         };
 
@@ -238,6 +380,9 @@ impl LLMForwarder {
             let body = response.text().await.unwrap_or_default();
             return Err(format!("Server returned {}: {}", status, body).into());
         }
+
+        // Reset connection errors on success
+        state.lock().await.connection_errors = 0;
 
         if config.debug {
             eprintln!("[LLMForwarder] Batch {} sent successfully", payload.batch_id);
@@ -267,57 +412,77 @@ impl Analyzer for LLMForwarder {
         self.start_background_flush();
 
         let state = Arc::clone(&self.state);
-        let config = self.config.clone();
         let hostname = self.hostname.clone();
-
-        // Create HTTP client for immediate flushes
-        let client = Arc::new(
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(config.timeout_secs))
-                .build()
-                .unwrap_or_default()
-        );
 
         let processed_stream = stream.then(move |event| {
             let state = Arc::clone(&state);
-            let config = config.clone();
             let hostname = hostname.clone();
-            let client = Arc::clone(&client);
 
             async move {
                 // Only forward llm_detector events
                 if event.source == "llm_detector" {
                     let (category, provider, model, tool_name) = Self::extract_detection(&event.data);
+                    
+                    // Check if this is an HTTP header pre-detection (from_raw_ssl: false)
+                    // These are duplicates - the same call will be detected again from SSL body
+                    let from_raw_ssl = event.data.get("_detection")
+                        .and_then(|d| d.get("from_raw_ssl"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    
+                    if !from_raw_ssl && provider.is_none() {
+                        // Skip HTTP header detection without provider - SSL body will capture it
+                        return event;
+                    }
+                    
+                    let provider_str = provider.clone().unwrap_or_else(|| "unknown".to_string());
+                    
+                    // Build process_id using stable signature (survives restarts)
+                    // Model excluded from key: requests='gpt-4o-mini', responses='gpt-4o-mini-2024-07-18'
+                    let process_id = format!("{}:{}:{}", hostname, event.comm, provider_str);
+                    
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
 
-                    let forwarded = ForwardedEvent {
-                        timestamp: event.timestamp,
-                        pid: event.pid,
+                    // Key by process+provider, not PID (stable across restarts)
+                    let key = ProcessKey {
                         comm: event.comm.clone(),
-                        category,
-                        provider,
-                        model,
-                        tool_name,
-                        data: event.data.clone(),
+                        provider: provider_str.clone(),
                     };
 
-                    // Add to buffer and check if we need to flush
-                    let should_flush = {
-                        let mut s = state.lock().await;
-                        s.buffer.push(forwarded);
-                        s.buffer.len() >= config.batch_size
-                    };
-
-                    // Flush if batch size reached
-                    if should_flush {
-                        let events = {
-                            let mut s = state.lock().await;
-                            s.last_flush = std::time::Instant::now();
-                            std::mem::take(&mut s.buffer)
+                    let mut s = state.lock().await;
+                    
+                    if let Some(agg) = s.aggregates.get_mut(&key) {
+                        // Update existing aggregate
+                        agg.event.timestamp = event.timestamp;
+                        agg.event.category = category;
+                        agg.event.provider = provider;
+                        agg.event.model = model;
+                        agg.event.tool_name = tool_name;
+                        agg.event.data = event.data.clone();
+                        agg.event.call_count += 1;
+                    } else {
+                        // Create new aggregate
+                        let forwarded = ForwardedEvent {
+                            timestamp: event.timestamp,
+                            pid: event.pid,
+                            comm: event.comm.clone(),
+                            category,
+                            provider,
+                            model,
+                            tool_name,
+                            data: event.data.clone(),
+                            process_id,
+                            call_count: 1,
+                            window_start: now_ms,
                         };
-
-                        if let Err(e) = Self::send_batch(&client, &config, &hostname, events).await {
-                            eprintln!("[LLMForwarder] Failed to send batch: {}", e);
-                        }
+                        s.aggregates.insert(key, AggregatedEvent {
+                            event: forwarded,
+                            first_seen: std::time::Instant::now(),
+                            initial_sent: false,
+                        });
                     }
                 }
 
@@ -383,6 +548,9 @@ mod tests {
             batch_id: "test-batch".to_string(),
             timestamp: 1234567890,
             event_count: 1,
+            collector_version: "0.1.0".to_string(),
+            os_info: "linux x86_64".to_string(),
+            connection_errors: 0,
             events: vec![ForwardedEvent {
                 timestamp: 1000000,
                 pid: 123,
@@ -392,6 +560,9 @@ mod tests {
                 model: Some("gpt-4".to_string()),
                 tool_name: None,
                 data: serde_json::json!({"test": "data"}),
+                process_id: "test-host:test:openai:gpt-4".to_string(),
+                call_count: 5,
+                window_start: 1234560000,
             }],
         };
 
@@ -399,5 +570,9 @@ mod tests {
         assert!(json.contains("test-host"));
         assert!(json.contains("llm_request"));
         assert!(json.contains("openai"));
+        assert!(json.contains("call_count"));
+        assert!(json.contains("process_id"));
+        assert!(json.contains("collector_version"));
+        assert!(json.contains("os_info"));
     }
 }
